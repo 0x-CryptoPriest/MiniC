@@ -9,6 +9,13 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 DMG_PATH="$ROOT_DIR/$APP_NAME.dmg"
 
+# Version: $VERSION if set, else the pushed tag in CI, else the latest local tag.
+if [[ -z "${VERSION:-}" && "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+    VERSION="$GITHUB_REF_NAME"
+fi
+VERSION="${VERSION:-$(git -C "$ROOT_DIR" describe --tags --abbrev=0 2>/dev/null || echo 0.0.0)}"
+VERSION="${VERSION#v}"
+
 echo "==> Building release binary..."
 swift build --package-path "$ROOT_DIR" -c release
 
@@ -18,7 +25,7 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$ROOT_DIR/.build/release/$APP_NAME" "$MACOS_DIR/$APP_NAME"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 
-cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
+cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -36,9 +43,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
-    <string>1.2.0</string>
+    <string>$VERSION</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.0</string>
+    <string>$VERSION</string>
     <key>NSHumanReadableCopyright</key>
     <string>MiniC</string>
     <key>LSMinimumSystemVersion</key>
@@ -54,7 +61,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "==> Built $APP_DIR"
+echo "==> Built $APP_DIR (version $VERSION)"
 
 echo "==> Signing .app bundle..."
 codesign --force --deep --sign - --identifier "local.minic" "$APP_DIR"

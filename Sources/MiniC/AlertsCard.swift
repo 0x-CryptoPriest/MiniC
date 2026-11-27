@@ -14,6 +14,11 @@ struct AlertsCard: View {
         Decimal(string: thresholdInput.trimmingCharacters(in: .whitespacesAndNewlines), locale: Locale(identifier: "en_US_POSIX"))
     }
 
+    private var triggersImmediately: Bool {
+        guard let threshold = parsedThreshold, let price = viewModel.ticker?.price else { return false }
+        return direction == .above ? price >= threshold : price <= threshold
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
@@ -54,6 +59,12 @@ struct AlertsCard: View {
                     Divider()
 
                     addAlertRow
+
+                    if triggersImmediately {
+                        Text("Price is already \(direction.label.lowercased()) this — the alert will fire right away.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }

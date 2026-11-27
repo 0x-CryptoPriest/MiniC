@@ -69,11 +69,14 @@ struct HyperliquidWebSocketProvider: TickerStreamProvider {
                         // no data) is detected and reconnected instead of hanging.
                         // Healthy connections always see a pong within the window.
                         let message = try await Self.receive(webSocket, timeout: Self.receiveTimeout)
+                        // A malformed frame is skipped, not treated as a dead socket.
                         guard let text = message.textValue,
-                              let tick = try decodeTrade(from: text, expectedSymbol: streamSymbol) else {
+                              let trades = try? HyperliquidTradeDecoder.decodeTrades(from: text, expectedSymbol: streamSymbol) else {
                             continue
                         }
-                        continuation.yield(coin.liveTicker(price: tick.price, date: tick.date, volume24: nil))
+                        for trade in trades {
+                            continuation.yield(coin.liveTicker(price: trade.price, date: trade.date, volume24: nil))
+                        }
                     }
                 } catch {
                     continuation.finish(throwing: error)
@@ -98,33 +101,38 @@ struct HyperliquidWebSocketProvider: TickerStreamProvider {
         }
         try await webSocket.send(.string(text))
     }
-
-    private func decodeTrade(from text: String, expectedSymbol: String) throws -> HyperliquidTrade? {
-        try HyperliquidTradeDecoder.decodeTrade(from: text, expectedSymbol: expectedSymbol)
-    }
 }
 
 enum HyperliquidTradeDecoder {
     private static let decoder = JSONDecoder()
 
+    /// Most recent trade in a frame, or nil for non-trade frames.
     static func decodeTrade(from text: String, expectedSymbol: String) throws -> HyperliquidTrade? {
+        try decodeTrades(from: text, expectedSymbol: expectedSymbol).last
+    }
+
+    /// Every trade in a frame for `expectedSymbol`, oldest first. Frames batch
+    /// several trades; returning all of them lets alerts see intra-batch moves,
+    /// and sorting by time makes "latest" independent of the feed's array order.
+    static func decodeTrades(from text: String, expectedSymbol: String) throws -> [HyperliquidTrade] {
         let data = Data(text.utf8)
         // Decode the channel first so non-trade frames (e.g. subscription
         // acknowledgements, whose `data` is an object not an array) are skipped
         // before attempting the stricter trade decode.
         let envelope = try decoder.decode(HyperliquidEnvelope.self, from: data)
         guard envelope.channel == "trades" else {
-            return nil
+            return []
         }
 
         let message = try decoder.decode(HyperliquidTradesMessage.self, from: data)
-        guard let trade = message.data.first,
-              trade.coin == expectedSymbol,
-              let price = Decimal(exchangeString: trade.price) else {
-            return nil
-        }
-
-        return HyperliquidTrade(price: price, date: Date(exchangeMilliseconds: Double(trade.time)))
+        return message.data
+            .filter { $0.coin == expectedSymbol }
+            .sorted { $0.time < $1.time }
+            .compactMap { trade in
+                Decimal(exchangeString: trade.price).map {
+                    HyperliquidTrade(price: $0, date: Date(exchangeMilliseconds: Double(trade.time)))
+                }
+            }
     }
 }
 

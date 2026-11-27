@@ -25,6 +25,9 @@ jobs:
       - name: Show toolchain
         run: swift --version
 
+      - name: Run tests
+        run: swift test
+
       - name: Build app and DMG
         run: ./scripts/make_app.sh
 

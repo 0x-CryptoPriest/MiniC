@@ -58,6 +58,7 @@ final class TickerViewModel: ObservableObject {
     private var baseline = PriceBaseline()
     private var baselineCoinID: String?
     private var lastBaselineFetch: Date?
+    private var lastBaselineAttempt: Date?
     private var baselineTask: Task<Void, Never>?
     private let tickSubject = PassthroughSubject<BTCTicker, Never>()
     private var cancellables = Set<AnyCancellable>()
@@ -143,8 +144,12 @@ final class TickerViewModel: ObservableObject {
         catalogTask?.cancel()
         let service = catalogService
         catalogTask = Task { [weak self] in
-            guard let names = try? await service.coins(), !names.isEmpty else { return }
+            guard var names = try? await service.coins(), !names.isEmpty else { return }
             guard let self, !Task.isCancelled else { return }
+            // Keep the user's pick listed (and persisted) even if it fell out of the top 50.
+            if !names.contains(self.selectedCoin.id) {
+                names.append(self.selectedCoin.id)
+            }
             self.coins = names.map(CoinInfo.hyperliquid)
             UserDefaults.standard.set(names, forKey: Self.catalogCacheKey)
         }
@@ -376,19 +381,29 @@ final class TickerViewModel: ObservableObject {
     /// is still fresh, so it is safe to call on every tick.
     private func refreshBaseline(force: Bool) {
         let coinID = selectedCoin.id
-        if !force,
-           baselineCoinID == coinID,
-           let lastBaselineFetch,
-           Date().timeIntervalSince(lastBaselineFetch) < Self.baselineRefreshInterval {
-            return
+        if !force {
+            // Never cancel an in-flight fetch from the tick path (that starved
+            // slow requests on busy coins), and throttle retries after failures.
+            if baselineTask != nil { return }
+            if let lastBaselineAttempt,
+               Date().timeIntervalSince(lastBaselineAttempt) < Self.baselineRetryInterval {
+                return
+            }
+            if baselineCoinID == coinID,
+               let lastBaselineFetch,
+               Date().timeIntervalSince(lastBaselineFetch) < Self.baselineRefreshInterval {
+                return
+            }
         }
 
         baselineTask?.cancel()
+        lastBaselineAttempt = Date()
         let service = candleService
         baselineTask = Task { [weak self] in
             let candles = try? await service.candles(coinID: coinID)
-            guard let self, !Task.isCancelled, let candles else { return }
-            guard self.selectedCoin.id == coinID else { return }
+            guard let self, !Task.isCancelled else { return }
+            self.baselineTask = nil
+            guard let candles, self.selectedCoin.id == coinID else { return }
             self.baseline = PriceBaseline(candles: candles)
             self.baselineCoinID = coinID
             self.lastBaselineFetch = Date()
@@ -529,6 +544,7 @@ final class TickerViewModel: ObservableObject {
     private static let primaryWindowKey = "primaryChangeWindow"
     private static let secondaryWindowKey = "secondaryChangeWindow"
     private static let baselineRefreshInterval: TimeInterval = 5 * 60
+    private static let baselineRetryInterval: TimeInterval = 15
     private static let offlineThreshold = 4
     private static let catalogCacheKey = "cachedCatalog"
     private static let canUseUserNotifications = Bundle.main.bundleURL.pathExtension == "app"
