@@ -2,6 +2,7 @@ import SwiftUI
 
 enum CryptoMinbarDesign {
     static let panelWidth: CGFloat = 320
+    static let expandedPanelWidth: CGFloat = 600
     static let sectionSpacing: CGFloat = 10
     static let contentPadding: CGFloat = 14
     static let cardCornerRadius: CGFloat = 12

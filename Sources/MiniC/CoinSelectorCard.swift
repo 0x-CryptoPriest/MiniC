@@ -4,16 +4,25 @@ struct CoinSelectorCard: View {
     @ObservedObject var viewModel: TickerViewModel
     @State private var isExpanded = false
     @State private var query = ""
+    @State private var tab: CoinInfo.Market = .crypto
 
     private var filteredCoins: [CoinInfo] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return viewModel.coins }
-        return viewModel.coins.filter { $0.symbol.localizedCaseInsensitiveContains(trimmed) }
+        let inTab = viewModel.coins.filter { $0.market == tab }
+        guard !trimmed.isEmpty else { return inTab }
+        return inTab.filter { $0.symbol.localizedCaseInsensitiveContains(trimmed) }
+    }
+
+    /// Tabs that have at least one market (hides tradfi tabs while offline).
+    private var availableTabs: [CoinInfo.Market] {
+        CoinInfo.Market.allCases.filter { market in viewModel.coins.contains { $0.market == market } }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
+                // Open on the tab of the current pick.
+                if !isExpanded { tab = viewModel.selectedCoin.market }
                 withAnimation(.snappy(duration: 0.2)) { isExpanded.toggle() }
             } label: {
                 HStack(spacing: 6) {
@@ -34,6 +43,8 @@ struct CoinSelectorCard: View {
             .buttonStyle(.plain)
 
             if isExpanded {
+                PillTabs(options: availableTabs, selection: $tab, fill: true) { $0.tabLabel }
+
                 TextField("Search symbol", text: $query)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("Search symbol")

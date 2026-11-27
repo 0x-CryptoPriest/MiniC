@@ -24,6 +24,39 @@ enum DisplayFormatters {
         percent.string(from: NSDecimalNumber(decimal: value)) ?? "—"
     }
 
+    private static let finePercent: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.minimumFractionDigits = 4
+        formatter.maximumFractionDigits = 4
+        formatter.positivePrefix = "+"
+        return formatter
+    }()
+
+    /// Signed percent with 4 decimals for tiny rates (hourly funding), e.g. "+0.0013".
+    static func finePercentString(_ value: Decimal) -> String {
+        finePercent.string(from: NSDecimalNumber(decimal: value)) ?? "—"
+    }
+
+    /// Compact dollars for large totals, e.g. "$1.23B" / "$845.2M".
+    static func compactUSD(_ value: Decimal) -> String {
+        "$" + compactNumber(value)
+    }
+
+    /// Compact count, e.g. "1.23B" / "845.2M" / "950".
+    static func compactNumber(_ value: Decimal) -> String {
+        // ponytail: hand-rolled because FormatStyle's `.notation(.compactName)` needs macOS 15.
+        let amount = (value as NSDecimalNumber).doubleValue
+        let units: [(Double, String)] = [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")]
+        guard let (scale, suffix) = units.first(where: { abs(amount) >= $0.0 }) else {
+            return String(format: abs(amount) >= 10 || amount == 0 ? "%.0f" : "%.2f", amount)
+        }
+        let scaled = amount / scale
+        let digits = abs(scaled) >= 100 ? 1 : 2
+        return String(format: "%.\(digits)f", locale: Locale(identifier: "en_US"), scaled) + suffix
+    }
+
     /// Grouped price string with magnitude-adaptive precision (no currency
     /// symbol), so sub-dollar coins (e.g. $0.0000123) don't collapse to "$0.00"
     /// while large prices keep two decimals.

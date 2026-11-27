@@ -21,6 +21,20 @@ final class TickerViewModel: ObservableObject {
     /// 24h of 5-minute candles backing the popover sparkline (same data as the
     /// change baseline; reused so the chart costs no extra network).
     @Published private(set) var chartCandles: [PriceCandle] = []
+    /// Candles for the full chart in the expanded view, at `chartInterval`.
+    @Published private(set) var proChartCandles: [PriceCandle] = []
+    @Published var chartInterval: ChartInterval {
+        didSet {
+            guard chartInterval != oldValue else { return }
+            proChartCandles = []
+            UserDefaults.standard.set(chartInterval.rawValue, forKey: Self.chartIntervalKey)
+        }
+    }
+    /// Funding, open interest, etc. for the expanded details view.
+    @Published private(set) var marketStats: MarketStats?
+    @Published var isShowingDetails: Bool {
+        didSet { UserDefaults.standard.set(isShowingDetails, forKey: Self.showDetailsKey) }
+    }
     @Published var alerts: [PriceAlert] {
         didSet { saveAlerts() }
     }
@@ -49,6 +63,7 @@ final class TickerViewModel: ObservableObject {
     private let streamProvider: any TickerStreamProvider
     private let candleService: any CandleProviding
     private let catalogService: any CoinCatalogProviding
+    private let statsService: any MarketStatsProviding
     private var streamTask: Task<Void, Never>?
     private var connectionSetupTask: Task<Void, Never>?
     private var connectionRequestVersion = 0
@@ -66,11 +81,16 @@ final class TickerViewModel: ObservableObject {
     init(
         streamProvider: any TickerStreamProvider = HyperliquidWebSocketProvider(),
         candleService: any CandleProviding = HyperliquidCandleService(),
-        catalogService: any CoinCatalogProviding = HyperliquidMetaService()
+        catalogService: any CoinCatalogProviding = HyperliquidMetaService(),
+        statsService: any MarketStatsProviding = HyperliquidMetaService()
     ) {
         self.streamProvider = streamProvider
         self.candleService = candleService
         self.catalogService = catalogService
+        self.statsService = statsService
+        self.isShowingDetails = UserDefaults.standard.bool(forKey: Self.showDetailsKey)
+        self.chartInterval = UserDefaults.standard.string(forKey: Self.chartIntervalKey)
+            .flatMap(ChartInterval.init(rawValue:)) ?? .h1
         self.showChangeInBar = UserDefaults.standard.bool(forKey: "showChangeInBar")
         self.alerts = Self.loadAlerts()
         let initialCoins = Self.cachedCatalog() ?? CoinInfo.defaultSymbols
@@ -106,7 +126,56 @@ final class TickerViewModel: ObservableObject {
         return "\(ticker.symbol) \(price) \(DisplayFormatters.percentString(change))%"
     }
 
-    var feedSourceLabel: String { "Hyperliquid" }
+    var feedSourceLabel: String {
+        selectedCoin.dex.map { "Hyperliquid · \($0)" } ?? "Hyperliquid"
+    }
+
+    /// 24h high/low from the candles already fetched for the chart.
+    var dayHigh: Decimal? { chartCandles.map(\.high).max() }
+    var dayLow: Decimal? { chartCandles.map(\.low).min() }
+
+    /// The full chart's candles with the forming candle patched by the live
+    /// price, so the last bar moves between 30s refetches.
+    var liveProChartCandles: [PriceCandle] {
+        guard var last = proChartCandles.last, let ticker,
+              ticker.id == selectedCoin.id, ticker.date <= last.closeTime else {
+            return proChartCandles
+        }
+        last = PriceCandle(
+            closeTime: last.closeTime, open: last.open,
+            high: max(last.high, ticker.price), low: min(last.low, ticker.price),
+            close: ticker.price, volume: last.volume
+        )
+        return proChartCandles.dropLast() + [last]
+    }
+
+    /// Polls full-chart candles for the selected coin and interval while the
+    /// caller's task lives (driven by the chart's `.task(id:)`).
+    func runProChartLoop() async {
+        let coinID = selectedCoin.id
+        let interval = chartInterval
+        while !Task.isCancelled {
+            if let candles = try? await candleService.candles(coinID: coinID, interval: interval, count: Self.proChartFetchCount),
+               !Task.isCancelled, selectedCoin.id == coinID, chartInterval == interval {
+                proChartCandles = candles
+            }
+            try? await Task.sleep(for: Self.statsRefreshInterval)
+        }
+    }
+
+    /// Polls market stats for the selected coin while the caller's task lives.
+    /// Driven by the details view's `.task(id:)`, so it stops when the view goes
+    /// away and restarts on coin change.
+    func runStatsLoop() async {
+        let coinID = selectedCoin.id
+        while !Task.isCancelled {
+            if let stats = try? await statsService.stats(coin: coinID),
+               !Task.isCancelled, selectedCoin.id == coinID {
+                marketStats = stats
+            }
+            try? await Task.sleep(for: Self.statsRefreshInterval)
+        }
+    }
 
     /// The large headline price shown in the popover, formatted as USD currency.
     var heroPriceText: String {
@@ -180,6 +249,8 @@ final class TickerViewModel: ObservableObject {
         primaryChange = nil
         secondaryChange = nil
         chartCandles = []
+        marketStats = nil
+        proChartCandles = []
         baseline = PriceBaseline()
         baselineCoinID = nil
         UserDefaults.standard.set(coin.id, forKey: Self.selectedCoinIDKey)
@@ -547,5 +618,11 @@ final class TickerViewModel: ObservableObject {
     private static let baselineRetryInterval: TimeInterval = 15
     private static let offlineThreshold = 4
     private static let catalogCacheKey = "cachedCatalog"
+    private static let showDetailsKey = "showDetails"
+    private static let chartIntervalKey = "proChartInterval"
+    /// 120 visible bars plus warm-up history for the slowest indicator (MACD ≈ 34).
+    static let proChartVisibleCount = 120
+    private static let proChartFetchCount = 170
+    private static let statsRefreshInterval: Duration = .seconds(30)
     private static let canUseUserNotifications = Bundle.main.bundleURL.pathExtension == "app"
 }

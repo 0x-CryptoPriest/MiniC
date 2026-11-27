@@ -2,6 +2,8 @@ import SwiftUI
 
 struct PopoverActionBar: View {
     let isShowingSettings: Bool
+    let isShowingDetails: Bool
+    let toggleDetails: () -> Void
     let refresh: () -> Void
     let toggleSettings: () -> Void
     let quit: () -> Void
@@ -12,6 +14,15 @@ struct PopoverActionBar: View {
                 .buttonStyle(.borderedProminent)
 
             Spacer()
+
+            Toggle(isOn: Binding(get: { isShowingDetails }, set: { _ in toggleDetails() })) {
+                Image(systemName: isShowingDetails
+                      ? "arrow.down.right.and.arrow.up.left"
+                      : "arrow.up.left.and.arrow.down.right")
+            }
+            .toggleStyle(.button)
+            .help(isShowingDetails ? "Hide market details" : "Show market details")
+            .accessibilityLabel("Market details")
 
             Toggle(isOn: Binding(get: { isShowingSettings }, set: { _ in toggleSettings() })) {
                 Image(systemName: "gearshape")
