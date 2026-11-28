@@ -56,6 +56,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <dict>
         <key>NSAllowsArbitraryLoads</key>
         <false/>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
     </dict>
 </dict>
 </plist>

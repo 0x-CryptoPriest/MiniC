@@ -8,6 +8,8 @@ protocol CoinCatalogProviding: Sendable {
 protocol MarketStatsProviding: Sendable {
     /// Live market context for one perp (funding, open interest, ...), or nil if unlisted.
     func stats(coin: String) async throws -> MarketStats?
+    /// Stats for every listed market on both DEXes, keyed by coin name.
+    func allStats() async throws -> [String: MarketStats]
 }
 
 /// Per-market context from Hyperliquid's `metaAndAssetCtxs`.
@@ -24,6 +26,11 @@ struct MarketStats: Equatable, Sendable {
     let maxLeverage: Int?
 
     var openInterestUSD: Decimal? { openInterest.map { $0 * markPrice } }
+    /// 24h change of the mark price vs the previous day's price, in percent.
+    var dayChangePercent: Decimal? {
+        guard let prevDayPrice, prevDayPrice != 0 else { return nil }
+        return (markPrice - prevDayPrice) / prevDayPrice * 100
+    }
     /// Mark vs oracle, in percent.
     var premiumPercent: Decimal? {
         guard let oraclePrice, oraclePrice != 0 else { return nil }
@@ -36,11 +43,11 @@ struct MarketStats: Equatable, Sendable {
 /// the `xyz` DEX. Hyperliquid has no market cap, so 24h notional volume is the
 /// relevance proxy; delisted assets are excluded.
 struct HyperliquidMetaService: CoinCatalogProviding, MarketStatsProviding {
-    private let session: URLSession
+    private let info: HyperliquidInfo
     private static let limit = 50
 
-    init(session: URLSession = .shared) {
-        self.session = session
+    init(info: HyperliquidInfo = HyperliquidInfo()) {
+        self.info = info
     }
 
     func coins() async throws -> [String] {
@@ -56,6 +63,16 @@ struct HyperliquidMetaService: CoinCatalogProviding, MarketStatsProviding {
         try await markets(dex: CoinInfo.dex(of: coin)).first { $0.name == coin }?.stats
     }
 
+    func allStats() async throws -> [String: MarketStats] {
+        async let tradfi = try? markets(dex: CoinInfo.tradfiDex)
+        let crypto = try await markets(dex: nil)
+        var result: [String: MarketStats] = [:]
+        for market in crypto + (await tradfi ?? []) where !market.isDelisted {
+            result[market.name] = market.stats
+        }
+        return result
+    }
+
     private static func mostActive(_ markets: [Market], limit: Int) -> [String] {
         markets
             .filter { !$0.isDelisted }
@@ -65,15 +82,9 @@ struct HyperliquidMetaService: CoinCatalogProviding, MarketStatsProviding {
     }
 
     private func markets(dex: String?) async throws -> [Market] {
-        var request = URLRequest(url: URL(string: "https://api.hyperliquid.xyz/info")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var body = ["type": "metaAndAssetCtxs"]
         if let dex { body["dex"] = dex }
-        request.httpBody = try JSONEncoder().encode(body)
-
-        let (data, _) = try await session.data(for: request)
-        return try Self.decodeMarkets(data)
+        return try Self.decodeMarkets(await info.post(body))
     }
 
     static func decodeMarkets(_ data: Data) throws -> [Market] {

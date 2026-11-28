@@ -37,6 +37,7 @@ struct MarketDetailsTests {
         #expect(stats.maxLeverage == 20)
         #expect(stats.openInterestUSD == 150_000)
         #expect(stats.fundingRate == Decimal(string: "0.0000125"))
+        #expect(stats.dayChangePercent.map { abs(($0 as NSDecimalNumber).doubleValue - 1.35135) < 0.001 } == true) // 148 → 150
         #expect(stats.premiumPercent.map { ($0 as NSDecimalNumber).doubleValue } .map { abs($0 - 0.6711) < 0.001 } == true)
     }
 

@@ -5,6 +5,9 @@ struct AlertsCard: View {
     @State private var isExpanded = false
     @State private var thresholdInput = ""
     @State private var direction: PriceAlert.Direction = .above
+    @State private var kind: PriceAlert.Kind = .price
+    @State private var repeats = false
+    @State private var note = ""
 
     private var selectedCoinAlerts: [PriceAlert] {
         viewModel.alerts.filter { $0.symbol == viewModel.selectedCoin.id }
@@ -15,7 +18,7 @@ struct AlertsCard: View {
     }
 
     private var triggersImmediately: Bool {
-        guard let threshold = parsedThreshold, let price = viewModel.ticker?.price else { return false }
+        guard kind == .price, let threshold = parsedThreshold, let price = viewModel.ticker?.price else { return false }
         return direction == .above ? price >= threshold : price <= threshold
     }
 
@@ -26,7 +29,7 @@ struct AlertsCard: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "bell.badge")
-                    Text("Price Alerts")
+                    Text("Alerts")
                     if !selectedCoinAlerts.isEmpty {
                         Text("\(selectedCoinAlerts.count)")
                             .monospacedDigit()
@@ -73,6 +76,36 @@ struct AlertsCard: View {
     }
 
     private var addAlertRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Picker("Kind", selection: $kind) {
+                    ForEach(PriceAlert.Kind.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                Spacer()
+                Toggle("Repeat", isOn: $repeats)
+                    .toggleStyle(.checkbox)
+                    .help("Fire again each time the level is crossed")
+            }
+            .font(.caption)
+            valueRow
+            TextField("Note (optional)", text: $note)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption)
+        }
+    }
+
+    private var valuePlaceholder: String {
+        switch kind {
+        case .price: "Price"
+        case .dayChange: "e.g. 5 or -5"
+        case .funding: "e.g. 0.01"
+        case .rsi: "e.g. 70"
+        }
+    }
+
+    private var valueRow: some View {
         HStack(spacing: 8) {
             Picker("Direction", selection: $direction) {
                 ForEach(PriceAlert.Direction.allCases, id: \.self) { direction in
@@ -82,7 +115,7 @@ struct AlertsCard: View {
             .labelsHidden()
             .fixedSize()
 
-            TextField("Price", text: $thresholdInput)
+            TextField(valuePlaceholder, text: $thresholdInput)
                 .textFieldStyle(.roundedBorder)
                 .monospacedDigit()
                 .onSubmit(addAlert)
@@ -101,10 +134,24 @@ struct AlertsCard: View {
             Image(systemName: alert.isTriggered ? "checkmark.circle.fill" : "bell.fill")
                 .foregroundStyle(alert.isTriggered ? CryptoMinbarDesign.positive : CryptoMinbarDesign.accent)
 
-            Text("\(alert.direction.label) \(viewModel.formatPrice(alert.threshold))")
-                .font(.callout)
-                .monospacedDigit()
-                .foregroundStyle(alert.isTriggered ? .secondary : .primary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(alert.kind == .price ? "" : alert.kind.label + " ")\(alert.direction.label.lowercased()) \(alert.kind.format(alert.threshold))")
+                    .font(.callout)
+                    .monospacedDigit()
+                    .foregroundStyle(alert.isTriggered ? .secondary : .primary)
+                if !alert.note.isEmpty {
+                    Text(alert.note)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            if alert.repeats {
+                Image(systemName: "repeat")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .help("Repeats")
+            }
 
             if alert.isTriggered {
                 Text("triggered")
@@ -115,7 +162,7 @@ struct AlertsCard: View {
             Spacer()
 
             if alert.isTriggered {
-                Button(action: { viewModel.resetAlert(alert) }) {
+                Button(action: { viewModel.resetAlert(id: alert.id) }) {
                     Image(systemName: "arrow.counterclockwise")
                 }
                 .buttonStyle(.plain)
@@ -123,7 +170,7 @@ struct AlertsCard: View {
                 .help("Reset alert")
             }
 
-            Button(action: { viewModel.deleteAlert(alert) }) {
+            Button(action: { viewModel.deleteAlert(id: alert.id) }) {
                 Image(systemName: "trash")
             }
             .buttonStyle(.plain)
@@ -136,7 +183,9 @@ struct AlertsCard: View {
         guard let threshold = parsedThreshold else {
             return
         }
-        viewModel.addAlert(threshold: threshold, direction: direction)
+        viewModel.addAlert(PriceAlert(symbol: viewModel.selectedCoin.id, threshold: threshold, direction: direction,
+                                      kind: kind, repeats: repeats, note: note.trimmingCharacters(in: .whitespacesAndNewlines)))
         thresholdInput = ""
+        note = ""
     }
 }

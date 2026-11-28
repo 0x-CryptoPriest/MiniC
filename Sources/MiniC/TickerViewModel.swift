@@ -4,6 +4,43 @@ import Foundation
 import ServiceManagement
 import UserNotifications
 
+/// A horizontal line on the full chart (drawn by the user or the agent).
+struct ChartLevel: Codable, Identifiable, Equatable, Sendable {
+    var id = UUID()
+    var price: Decimal
+    var label = ""
+    var byAgent = false
+}
+
+/// Launch-at-login switch; the system's login items in the app, a stub in tests.
+struct LoginItem: Sendable {
+    var isEnabled: @Sendable () -> Bool
+    var setEnabled: @Sendable (Bool) throws -> Void
+
+    static let system = LoginItem(
+        isEnabled: { SMAppService.mainApp.status == .enabled },
+        setEnabled: { try $0 ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() })
+    static let off = LoginItem(isEnabled: { false }, setEnabled: { _ in })
+}
+
+/// Runs `body` now and then every `interval` until the calling task is cancelled.
+@MainActor
+func repeatEvery(_ interval: Duration, _ body: @MainActor () async -> Void) async {
+    while !Task.isCancelled {
+        await body()
+        try? await Task.sleep(for: interval)
+    }
+}
+
+/// What the menu bar item shows, as one value (AppDelegate only draws it).
+struct StatusItemContent: Equatable {
+    var title: String
+    /// Longest realistic title for the current settings, to reserve a stable width.
+    var widthTemplate: String
+    /// 24h closes for the sparkline, or nil when it is off.
+    var sparkline: [Double]?
+}
+
 @MainActor
 final class TickerViewModel: ObservableObject {
     @Published private(set) var ticker: BTCTicker?
@@ -27,30 +64,80 @@ final class TickerViewModel: ObservableObject {
         didSet {
             guard chartInterval != oldValue else { return }
             proChartCandles = []
-            UserDefaults.standard.set(chartInterval.rawValue, forKey: Self.chartIntervalKey)
+            defaults.set(chartInterval.rawValue, forKey: Keys.chartInterval)
         }
     }
+    /// Every market's stats, for the top-movers list (polled while it is visible).
+    @Published private(set) var allMarketStats: [String: MarketStats] = [:]
+    /// 24h of hourly closes per coin for the top-movers mini charts.
+    @Published private(set) var sparklines: [String: [Decimal]] = [:]
+    private var sparklineFetchedAt: [String: Date] = [:]
     /// Funding, open interest, etc. for the expanded details view.
     @Published private(set) var marketStats: MarketStats?
     @Published var isShowingDetails: Bool {
-        didSet { UserDefaults.standard.set(isShowingDetails, forKey: Self.showDetailsKey) }
+        didSet { defaults.set(isShowingDetails, forKey: Keys.showDetails) }
     }
-    @Published var alerts: [PriceAlert] {
-        didSet { saveAlerts() }
+    /// The user's alerts; readings are applied here and notices posted.
+    @Published private(set) var alertBook: AlertBook {
+        didSet { if let data = try? JSONEncoder().encode(alertBook) { defaults.set(data, forKey: Keys.alerts) } }
     }
+    var alerts: [PriceAlert] { alertBook.alerts }
     @Published var showChangeInBar: Bool {
-        didSet { UserDefaults.standard.set(showChangeInBar, forKey: "showChangeInBar") }
+        didSet { defaults.set(showChangeInBar, forKey: Keys.showChangeInBar) }
+    }
+    /// Extra tickers shown after the main one in the menu bar ("ETH, SOL").
+    @Published var menuBarExtras: String {
+        didSet { defaults.set(menuBarExtras, forKey: Keys.menuBarExtras) }
+    }
+    @Published var showSparklineInBar: Bool {
+        didSet { defaults.set(showSparklineInBar, forKey: Keys.showSparklineInBar) }
+    }
+    /// Mark prices for `menuBarExtras`, refreshed every 20s.
+    @Published private(set) var extraPrices: [String: Decimal] = [:]
+    /// No trade for a while although the feed says it is live.
+    @Published private(set) var isFeedStale = false
+    /// Public Hyperliquid address for positions (not a secret).
+    @Published var walletAddress: String {
+        didSet {
+            defaults.set(walletAddress.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.walletAddress)
+            Task { await refreshAccount() }
+        }
+    }
+    @Published private(set) var account: HyperliquidAccount?
+    @Published var positionAlerts: [PositionAlert] {
+        didSet { if let data = try? JSONEncoder().encode(positionAlerts) { defaults.set(data, forKey: Keys.positionAlerts) } }
+    }
+    /// Starred coin IDs, in the order they were added.
+    @Published private(set) var favorites: [String] {
+        didSet { defaults.set(favorites, forKey: Keys.favorites) }
+    }
+    /// Horizontal lines on the full chart, per coin ID.
+    @Published private(set) var chartLevels: [String: [ChartLevel]] {
+        didSet { if let data = try? JSONEncoder().encode(chartLevels) { defaults.set(data, forKey: Keys.chartLevels) } }
+    }
+
+    func addLevel(_ price: Decimal, label: String = "", symbol: String? = nil, byAgent: Bool = false) {
+        chartLevels[symbol ?? selectedCoin.id, default: []].append(ChartLevel(price: price, label: label, byAgent: byAgent))
+    }
+
+    func removeLevel(_ id: UUID) {
+        for key in chartLevels.keys { chartLevels[key]?.removeAll { $0.id == id } }
+    }
+
+    func clearLevels(symbol: String? = nil, agentOnly: Bool = false) {
+        chartLevels[symbol ?? selectedCoin.id]?.removeAll { !agentOnly || $0.byAgent }
+    }
+
+    /// The open position on the selected coin, if a wallet is set.
+    var selectedPosition: HyperliquidAccount.Position? {
+        account?.positions.first { $0.coin == selectedCoin.id }
     }
     @Published var launchAtLogin: Bool {
         didSet {
             guard !isUpdatingLaunchAtLogin else { return }
             guard launchAtLogin != oldValue else { return }
             do {
-                if launchAtLogin {
-                    try SMAppService.mainApp.register()
-                } else {
-                    try SMAppService.mainApp.unregister()
-                }
+                try loginItem.setEnabled(launchAtLogin)
             } catch {
                 isUpdatingLaunchAtLogin = true
                 launchAtLogin = oldValue
@@ -60,10 +147,17 @@ final class TickerViewModel: ObservableObject {
         }
     }
 
+    /// A second coin overlaid on the full chart (see `runCompareLoop`).
+    @Published private(set) var compareCandles: [PriceCandle] = []
+
     private let streamProvider: any TickerStreamProvider
     private let candleService: any CandleProviding
     private let catalogService: any CoinCatalogProviding
     private let statsService: any MarketStatsProviding
+    private let accountService: any AccountProviding
+    private let defaults: UserDefaults
+    private let loginItem: LoginItem
+    private let notifier: AlertNotifier
     private var streamTask: Task<Void, Never>?
     private var connectionSetupTask: Task<Void, Never>?
     private var connectionRequestVersion = 0
@@ -82,23 +176,41 @@ final class TickerViewModel: ObservableObject {
         streamProvider: any TickerStreamProvider = HyperliquidWebSocketProvider(),
         candleService: any CandleProviding = HyperliquidCandleService(),
         catalogService: any CoinCatalogProviding = HyperliquidMetaService(),
-        statsService: any MarketStatsProviding = HyperliquidMetaService()
+        statsService: any MarketStatsProviding = HyperliquidMetaService(),
+        accountService: any AccountProviding = HyperliquidInfo(),
+        defaults: UserDefaults = .standard,
+        loginItem: LoginItem = .system,
+        notifier: AlertNotifier = .system
     ) {
         self.streamProvider = streamProvider
         self.candleService = candleService
         self.catalogService = catalogService
         self.statsService = statsService
-        self.isShowingDetails = UserDefaults.standard.bool(forKey: Self.showDetailsKey)
-        self.chartInterval = UserDefaults.standard.string(forKey: Self.chartIntervalKey)
-            .flatMap(ChartInterval.init(rawValue:)) ?? .h1
-        self.showChangeInBar = UserDefaults.standard.bool(forKey: "showChangeInBar")
-        self.alerts = Self.loadAlerts()
-        let initialCoins = Self.cachedCatalog() ?? CoinInfo.defaultSymbols
+        self.accountService = accountService
+        self.defaults = defaults
+        self.loginItem = loginItem
+        self.notifier = notifier
+        self.isShowingDetails = defaults.bool(forKey: Keys.showDetails)
+        self.chartInterval = defaults.string(forKey: Keys.chartInterval).flatMap(ChartInterval.init(rawValue:)) ?? .h1
+        self.showChangeInBar = defaults.bool(forKey: Keys.showChangeInBar)
+        self.menuBarExtras = defaults.string(forKey: Keys.menuBarExtras) ?? ""
+        self.showSparklineInBar = defaults.bool(forKey: Keys.showSparklineInBar)
+        self.walletAddress = defaults.string(forKey: Keys.walletAddress) ?? ""
+        self.favorites = defaults.stringArray(forKey: Keys.favorites) ?? []
+        self.positionAlerts = defaults.data(forKey: Keys.positionAlerts)
+            .flatMap { try? JSONDecoder().decode([PositionAlert].self, from: $0) } ?? []
+        self.chartLevels = defaults.data(forKey: Keys.chartLevels)
+            .flatMap { try? JSONDecoder().decode([String: [ChartLevel]].self, from: $0) } ?? [:]
+        self.alertBook = defaults.data(forKey: Keys.alerts)
+            .flatMap { try? JSONDecoder().decode(AlertBook.self, from: $0) } ?? AlertBook()
+        let initialCoins = defaults.stringArray(forKey: Keys.catalog).flatMap { $0.isEmpty ? nil : $0.map(CoinInfo.hyperliquid) }
+            ?? CoinInfo.defaultSymbols
         self.coins = initialCoins
-        self.selectedCoin = Self.storedCoin(in: initialCoins)
-        self.primaryWindow = Self.storedWindow(forKey: Self.primaryWindowKey, default: .h1)
-        self.secondaryWindow = Self.storedWindow(forKey: Self.secondaryWindowKey, default: .h24)
-        self.launchAtLogin = SMAppService.mainApp.status == .enabled
+        let storedID = defaults.string(forKey: Keys.selectedCoin)
+        self.selectedCoin = initialCoins.first { $0.id == storedID } ?? initialCoins[0]
+        self.primaryWindow = defaults.string(forKey: Keys.primaryWindow).flatMap(ChangeWindow.init(rawValue:)) ?? .h1
+        self.secondaryWindow = defaults.string(forKey: Keys.secondaryWindow).flatMap(ChangeWindow.init(rawValue:)) ?? .h24
+        self.launchAtLogin = loginItem.isEnabled()
 
         // Apply incoming ticks to UI state at most ~5x/sec (alerts still run on
         // every raw tick in the stream loop, so no threshold crossing is missed).
@@ -116,6 +228,22 @@ final class TickerViewModel: ObservableObject {
     }
 
     var statusTitle: String {
+        let extras = extraSymbols.map { id in
+            " · \(displaySymbol(for: id)) " + (extraPrices[id].map { "$\(DisplayFormatters.priceString($0))" } ?? "--")
+        }.joined()
+        return mainStatusTitle + (isFeedStale ? " ⚠︎" : "") + extras
+    }
+
+    /// Everything the menu bar item draws, derived from current state.
+    var statusItem: StatusItemContent {
+        StatusItemContent(
+            title: statusTitle,
+            widthTemplate: (showChangeInBar ? "MMMMMM $199,999.99 +99.99%" : "MMMMMM $199,999.99")
+                + " ⚠︎" + String(repeating: " · MMMM $99,999.99", count: extraSymbols.count),
+            sparkline: showSparklineInBar ? chartCandles.map { NSDecimalNumber(decimal: $0.close).doubleValue } : nil)
+    }
+
+    private var mainStatusTitle: String {
         guard let ticker else { return "\(selectedCoin.symbol) --" }
         let price = "$\(DisplayFormatters.priceString(ticker.price))"
         guard showChangeInBar, let change = primaryChange else {
@@ -124,6 +252,66 @@ final class TickerViewModel: ObservableObject {
         // `DisplayFormatters.percent` already prefixes "+" for non-negative
         // values, so no manual sign is added here (that produced "++0.42%").
         return "\(ticker.symbol) \(price) \(DisplayFormatters.percentString(change))%"
+    }
+
+    /// Coin IDs from `menuBarExtras`, at most three, excluding the selected one.
+    var extraSymbols: [String] {
+        let names = directory
+        let ids = menuBarExtras.split(whereSeparator: { $0 == "," || $0 == " " }).compactMap { names.resolve(String($0))?.id }
+        var seen = Set<String>()
+        return Array(ids.filter { $0 != selectedCoin.id && seen.insert($0).inserted }.prefix(3))
+    }
+
+    /// Mark prices for the extra menu-bar symbols.
+    private func refreshExtraPrices() async {
+        let ids = extraSymbols
+        guard !ids.isEmpty, let stats = try? await statsService.allStats() else { return }
+        extraPrices = Dictionary(uniqueKeysWithValues: ids.compactMap { id in stats[id].map { (id, $0.markPrice) } })
+    }
+
+    /// Trades can pause on quiet markets; 3 minutes without one while "live"
+    /// is treated as a stalled socket: flag it and reconnect.
+    private func checkFeedStall() {
+        let stale = connectionState == .live && (lastUpdated.map { Date().timeIntervalSince($0) > 180 } ?? false)
+        if stale && !isFeedStale { requestConnect() }
+        if stale != isFeedStale { isFeedStale = stale }
+    }
+
+    func refreshAccount() async {
+        let address = walletAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard AgentAppTools.isAddress(address) else {
+            account = nil
+            return
+        }
+        guard let fetched = try? await accountService.account(address: address) else { return }
+        account = fetched
+        if !positionAlerts.isEmpty {
+            let (updated, notices) = PositionAlert.check(positionAlerts, against: fetched)
+            if updated != positionAlerts { positionAlerts = updated }
+            notices.forEach(notifier.post)
+        }
+    }
+
+    /// The candle service, for views that fetch several coins at once (Compare).
+    nonisolated var candleSource: any CandleProviding { candleService }
+
+    func account(address: String) async throws -> HyperliquidAccount {
+        try await accountService.account(address: address)
+    }
+
+    var directory: CoinDirectory { CoinDirectory(coins: coins) }
+
+    /// Polls the overlay coin's candles at the chart's interval while the caller's task lives.
+    func runCompareLoop(coinID: String) async {
+        compareCandles = []
+        guard !coinID.isEmpty else { return }
+        let interval = chartInterval
+        await repeatEvery(.seconds(60)) {
+            if let candles = try? await candleService.candles(coinID: coinID, interval: interval, count: Self.proChartFetchCount),
+               !Task.isCancelled, chartInterval == interval {
+                compareCandles = candles
+            }
+        }
     }
 
     var feedSourceLabel: String {
@@ -154,12 +342,61 @@ final class TickerViewModel: ObservableObject {
     func runProChartLoop() async {
         let coinID = selectedCoin.id
         let interval = chartInterval
+        // One full history fetch, then only the latest few bars each refresh.
+        var loaded: [PriceCandle]?
         while !Task.isCancelled {
-            if let candles = try? await candleService.candles(coinID: coinID, interval: interval, count: Self.proChartFetchCount),
+            let count = loaded == nil ? Self.proChartFetchCount : 3
+            if let candles = try? await candleService.candles(coinID: coinID, interval: interval, count: count),
                !Task.isCancelled, selectedCoin.id == coinID, chartInterval == interval {
-                proChartCandles = candles
+                let merged = loaded.flatMap { Self.mergeCandles($0, candles, interval: interval, limit: Self.proChartFetchCount) }
+                // No merge (first load, or a gap after sleep): use the response, refetch in full if it was partial.
+                loaded = merged ?? (count == Self.proChartFetchCount ? candles : nil)
+                if let loaded { proChartCandles = loaded }
+                if merged == nil, count != Self.proChartFetchCount { continue }
             }
             try? await Task.sleep(for: Self.statsRefreshInterval)
+        }
+    }
+
+    /// Appends `recent` bars to `history`, replacing bars with the same close
+    /// time. Nil when `recent` doesn't connect to `history` (a gap).
+    nonisolated static func mergeCandles(_ history: [PriceCandle], _ recent: [PriceCandle], interval: ChartInterval, limit: Int) -> [PriceCandle]? {
+        guard let first = recent.first else { return history }
+        guard let last = history.last, first.closeTime <= last.closeTime.addingTimeInterval(interval.seconds + 1) else { return nil }
+        let kept = history.filter { $0.closeTime < first.closeTime }
+        return Array((kept + recent).suffix(limit))
+    }
+
+    /// Polls stats for all markets while the caller's task lives (top movers).
+    func runMoversLoop() async {
+        await repeatEvery(Self.moversRefreshInterval) {
+            if let stats = try? await statsService.allStats(), !Task.isCancelled {
+                allMarketStats = stats
+            }
+        }
+    }
+
+    /// Fetches 24h hourly closes for `ids` that have none or are older than
+    /// the refresh interval, concurrently.
+    func loadSparklines(for ids: [String]) async {
+        let now = Date()
+        let stale = ids.filter { id in
+            sparklineFetchedAt[id].map { now.timeIntervalSince($0) > Self.sparklineRefreshInterval } ?? true
+        }
+        guard !stale.isEmpty else { return }
+        let service = candleService
+        await withTaskGroup(of: (String, [Decimal]?).self) { group in
+            for id in stale {
+                group.addTask {
+                    // 50 hourly closes: the last 24 draw sparklines; all of them feed the screener's RSI and SMA 20.
+                    (id, try? await service.candles(coinID: id, interval: .h1, count: 50).map(\.close))
+                }
+            }
+            for await (id, closes) in group {
+                guard let closes, !closes.isEmpty else { continue }
+                sparklines[id] = closes
+                sparklineFetchedAt[id] = now
+            }
         }
     }
 
@@ -168,12 +405,11 @@ final class TickerViewModel: ObservableObject {
     /// away and restarts on coin change.
     func runStatsLoop() async {
         let coinID = selectedCoin.id
-        while !Task.isCancelled {
+        await repeatEvery(Self.statsRefreshInterval) {
             if let stats = try? await statsService.stats(coin: coinID),
                !Task.isCancelled, selectedCoin.id == coinID {
                 marketStats = stats
             }
-            try? await Task.sleep(for: Self.statsRefreshInterval)
         }
     }
 
@@ -194,6 +430,42 @@ final class TickerViewModel: ObservableObject {
         requestConnect()
         refreshBaseline(force: true)
         loadCatalog()
+        backgroundTasks.forEach { $0.cancel() }
+        backgroundTasks = [
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(60))
+                await repeatEvery(.seconds(60)) { await self?.sweepAlerts() }
+            },
+            Task { [weak self] in
+                await repeatEvery(.seconds(20)) {
+                    await self?.refreshExtraPrices()
+                    self?.checkFeedStall()
+                }
+            },
+            Task { [weak self] in await repeatEvery(.seconds(60)) { await self?.refreshAccount() } },
+        ]
+    }
+
+    private var backgroundTasks: [Task<Void, Never>] = []
+
+    /// The live stream only covers the selected symbol; every other alert is
+    /// checked here once a minute against all markets' stats (and 1h RSI).
+    // ponytail: 60s polling can miss a brief wick; subscribe per alerted symbol if that matters.
+    private func sweepAlerts() async {
+        let needed = alertBook.sweepSymbols(liveSymbol: selectedCoin.id)
+        guard !needed.isEmpty, let stats = try? await statsService.allStats(), !Task.isCancelled else { return }
+        var rsi: [String: Decimal] = [:]
+        for (symbol, kinds) in needed where kinds.contains(.rsi) {
+            if let candles = try? await candleService.candles(coinID: symbol, interval: .h1, count: 100),
+               let value = Indicators.rsi(candles.map { NSDecimalNumber(decimal: $0.close).doubleValue }).last ?? nil {
+                rsi[symbol] = Decimal(value)
+            }
+        }
+        post(alertBook.sweep(stats: stats, rsi: rsi, liveSymbol: selectedCoin.id, names: directory))
+    }
+
+    private func post(_ notices: [AlertNotice]) {
+        notices.forEach { notifier.post($0) }
     }
 
     func stop() {
@@ -204,6 +476,8 @@ final class TickerViewModel: ObservableObject {
         streamTask = nil
         baselineTask?.cancel()
         baselineTask = nil
+        backgroundTasks.forEach { $0.cancel() }
+        backgroundTasks = []
         catalogTask?.cancel()
         catalogTask = nil
     }
@@ -220,19 +494,25 @@ final class TickerViewModel: ObservableObject {
                 names.append(self.selectedCoin.id)
             }
             self.coins = names.map(CoinInfo.hyperliquid)
-            UserDefaults.standard.set(names, forKey: Self.catalogCacheKey)
+            self.defaults.set(names, forKey: Keys.catalog)
         }
     }
 
-    private static func cachedCatalog() -> [CoinInfo]? {
-        guard let names = UserDefaults.standard.stringArray(forKey: catalogCacheKey), !names.isEmpty else {
-            return nil
+    func isFavorite(_ coinID: String) -> Bool { favorites.contains(coinID) }
+
+    func toggleFavorite(_ coinID: String) {
+        if let index = favorites.firstIndex(of: coinID) {
+            favorites.remove(at: index)
+        } else {
+            favorites.append(coinID)
         }
-        return names.map(CoinInfo.hyperliquid)
     }
+
+    /// Starred coins that are still listed, in starred order.
+    var favoriteCoins: [CoinInfo] { favorites.compactMap { id in coins.first { $0.id == id } } }
 
     func selectCoin(id: String) {
-        guard let coin = coins.first(where: { $0.id == id }) else {
+        guard let coin = directory.coin(id: id) else {
             return
         }
         selectCoin(coin)
@@ -253,7 +533,7 @@ final class TickerViewModel: ObservableObject {
         proChartCandles = []
         baseline = PriceBaseline()
         baselineCoinID = nil
-        UserDefaults.standard.set(coin.id, forKey: Self.selectedCoinIDKey)
+        defaults.set(coin.id, forKey: Keys.selectedCoin)
         requestConnect()
         refreshBaseline(force: true)
     }
@@ -261,14 +541,14 @@ final class TickerViewModel: ObservableObject {
     func selectPrimaryWindow(_ window: ChangeWindow) {
         guard window != primaryWindow else { return }
         primaryWindow = window
-        UserDefaults.standard.set(window.rawValue, forKey: Self.primaryWindowKey)
+        defaults.set(window.rawValue, forKey: Keys.primaryWindow)
         recomputeChanges()
     }
 
     func selectSecondaryWindow(_ window: ChangeWindow) {
         guard window != secondaryWindow else { return }
         secondaryWindow = window
-        UserDefaults.standard.set(window.rawValue, forKey: Self.secondaryWindowKey)
+        defaults.set(window.rawValue, forKey: Keys.secondaryWindow)
         recomputeChanges()
     }
 
@@ -371,24 +651,10 @@ final class TickerViewModel: ObservableObject {
         )
     }
 
-    func addAlert(threshold: Decimal, direction: PriceAlert.Direction) {
-        alerts.append(PriceAlert(
-            symbol: selectedCoin.id,
-            threshold: threshold,
-            direction: direction
-        ))
-    }
-
-    func deleteAlert(_ alert: PriceAlert) {
-        alerts.removeAll { $0.id == alert.id }
-    }
-
-    func resetAlert(_ alert: PriceAlert) {
-        guard let index = alerts.firstIndex(where: { $0.id == alert.id }) else {
-            return
-        }
-        alerts[index].isTriggered = false
-    }
+    @discardableResult
+    func addAlert(_ alert: PriceAlert) -> PriceAlert { alertBook.add(alert) }
+    func deleteAlert(id: UUID) { alertBook.delete(id) }
+    func resetAlert(id: UUID) { alertBook.reset(id) }
 
     private func requestConnect() {
         connectionRequestVersion += 1
@@ -426,6 +692,7 @@ final class TickerViewModel: ObservableObject {
         guard tick.id == selectedCoin.id else { return }
         ticker = tick
         lastUpdated = Date()
+        if isFeedStale { isFeedStale = false }
         connectionState = .live
         streamFailureCount = 0
         errorMessage = nil
@@ -502,7 +769,7 @@ final class TickerViewModel: ObservableObject {
                         }
                         // Alerts run on every raw tick so no crossing is missed;
                         // UI state is updated on a throttled cadence via applyTick.
-                        self.checkAlerts(price: tick.price, symbol: tick.id)
+                        self.post(self.alertBook.apply(.price, value: tick.price, symbol: tick.id, names: self.directory))
                         self.tickSubject.send(tick)
                         delay = .seconds(1)
                     }
@@ -521,68 +788,10 @@ final class TickerViewModel: ObservableObject {
         }
     }
 
-    private func checkAlerts(price: Decimal, symbol: String) {
-        for index in alerts.indices where !alerts[index].isTriggered && alerts[index].symbol == symbol {
-            let triggered = switch alerts[index].direction {
-            case .above:
-                price >= alerts[index].threshold
-            case .below:
-                price <= alerts[index].threshold
-            }
-
-            if triggered {
-                alerts[index].isTriggered = true
-                fireNotification(for: alerts[index], price: price)
-            }
-        }
-    }
-
-    private func fireNotification(for alert: PriceAlert, price: Decimal) {
-        let content = UNMutableNotificationContent()
-        content.title = "\(displaySymbol(for: alert.symbol)) Alert"
-        content.body = "\(displaySymbol(for: alert.symbol)) is \(alert.direction.label.lowercased()) \(formatPrice(alert.threshold)); now at \(formatPrice(price))"
-        content.sound = .default
-        let request = UNNotificationRequest(identifier: alert.id.uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
-    }
-
-    func displaySymbol(for symbolID: String) -> String {
-        coins.first(where: { $0.id == symbolID })?.symbol ?? symbolID
-    }
+    func displaySymbol(for symbolID: String) -> String { directory.displaySymbol(symbolID) }
 
     func formatPrice(_ price: Decimal) -> String {
         "$\(DisplayFormatters.priceString(price))"
-    }
-
-    private func saveAlerts() {
-        guard let data = try? JSONEncoder().encode(alerts) else {
-            return
-        }
-        UserDefaults.standard.set(data, forKey: Self.priceAlertsKey)
-    }
-
-    private static func loadAlerts() -> [PriceAlert] {
-        guard let data = UserDefaults.standard.data(forKey: priceAlertsKey),
-              let alerts = try? JSONDecoder().decode([PriceAlert].self, from: data) else {
-            return []
-        }
-        return alerts
-    }
-
-    private static func storedCoin(in coins: [CoinInfo]) -> CoinInfo {
-        if let selectedCoinID = UserDefaults.standard.string(forKey: selectedCoinIDKey),
-           let storedCoin = coins.first(where: { $0.id == selectedCoinID }) {
-            return storedCoin
-        }
-        return coins[0]
-    }
-
-    private static func storedWindow(forKey key: String, default fallback: ChangeWindow) -> ChangeWindow {
-        guard let rawValue = UserDefaults.standard.string(forKey: key),
-              let window = ChangeWindow(rawValue: rawValue) else {
-            return fallback
-        }
-        return window
     }
 
     private static func notificationStatusText(for status: UNAuthorizationStatus) -> String {
@@ -610,19 +819,53 @@ final class TickerViewModel: ObservableObject {
         }
     }
 
-    private static let selectedCoinIDKey = "selectedCoinID"
-    private static let priceAlertsKey = "priceAlerts"
-    private static let primaryWindowKey = "primaryChangeWindow"
-    private static let secondaryWindowKey = "secondaryChangeWindow"
+    /// UserDefaults keys (names kept from earlier versions so settings survive).
+    private enum Keys {
+        static let selectedCoin = "selectedCoinID"
+        static let alerts = "priceAlerts"
+        static let primaryWindow = "primaryChangeWindow"
+        static let secondaryWindow = "secondaryChangeWindow"
+        static let catalog = "cachedCatalog"
+        static let showDetails = "showDetails"
+        static let chartInterval = "proChartInterval"
+        static let showChangeInBar = "showChangeInBar"
+        static let menuBarExtras = "menuBarExtras"
+        static let showSparklineInBar = "showSparklineInBar"
+        static let walletAddress = "agent.walletAddress"
+        static let chartLevels = "chartLevels"
+        static let favorites = "favoriteCoins"
+        static let positionAlerts = "positionAlerts"
+    }
     private static let baselineRefreshInterval: TimeInterval = 5 * 60
     private static let baselineRetryInterval: TimeInterval = 15
     private static let offlineThreshold = 4
-    private static let catalogCacheKey = "cachedCatalog"
-    private static let showDetailsKey = "showDetails"
-    private static let chartIntervalKey = "proChartInterval"
+    private static let moversRefreshInterval: Duration = .seconds(60)
+    private static let sparklineRefreshInterval: TimeInterval = 5 * 60
     /// 120 visible bars plus warm-up history for the slowest indicator (MACD ≈ 34).
-    static let proChartVisibleCount = 120
-    private static let proChartFetchCount = 170
+    nonisolated static let proChartVisibleCount = 120
+    /// Enough history to zoom out and pan back; Hyperliquid serves up to 5000.
+    nonisolated static let proChartFetchCount = 1000
     private static let statsRefreshInterval: Duration = .seconds(30)
     private static let canUseUserNotifications = Bundle.main.bundleURL.pathExtension == "app"
+}
+
+extension TickerViewModel: AgentHost {
+    func liveSnapshot() -> MarketSnapshot {
+        MarketSnapshot(
+            coin: selectedCoin,
+            live: .init(price: ticker?.price, time: ticker?.date, feedStatus: "\(connectionState)",
+                        changes: [(primaryWindow.label, primaryChange), (secondaryWindow.label, secondaryChange)],
+                        dayHigh: dayHigh, dayLow: dayLow),
+            stats: marketStats, candles: liveProChartCandles, interval: chartInterval, hourly: chartCandles, alerts: alerts)
+    }
+
+    func snapshot(for coinID: String) async -> MarketSnapshot {
+        if coinID == selectedCoin.id, !liveProChartCandles.isEmpty { return liveSnapshot() }
+        let coin = directory.coin(id: coinID) ?? .hyperliquid(coinID)
+        async let stats = try? statsService.stats(coin: coin.id)
+        async let candles = try? candleService.candles(coinID: coin.id, interval: .h1, count: 170)
+        let hourly = await candles ?? []
+        return MarketSnapshot(coin: coin, stats: await stats, candles: hourly, interval: .h1,
+                              hourly: Array(hourly.suffix(24)), alerts: alerts)
+    }
 }

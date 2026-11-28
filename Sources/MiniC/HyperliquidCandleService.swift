@@ -128,12 +128,12 @@ enum ChartInterval: String, CaseIterable, Identifiable, Sendable {
 /// Fetches a 24h candle snapshot from Hyperliquid's public REST `info` endpoint,
 /// so the change tiles are accurate the moment the app opens.
 struct HyperliquidCandleService: CandleProviding {
-    private let session: URLSession
+    private let info: HyperliquidInfo
     private static let lookback: TimeInterval = 24 * 60 * 60
     private static let interval = "5m"
 
-    init(session: URLSession = .shared) {
-        self.session = session
+    init(info: HyperliquidInfo = HyperliquidInfo()) {
+        self.info = info
     }
 
     func candles(coinID: String) async throws -> [PriceCandle] {
@@ -153,13 +153,7 @@ struct HyperliquidCandleService: CandleProviding {
             req: .init(coin: coinID, interval: interval, startTime: startMs, endTime: endMs)
         )
 
-        var request = URLRequest(url: URL(string: "https://api.hyperliquid.xyz/info")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(payload)
-
-        let (data, _) = try await session.data(for: request)
-        let raw = try JSONDecoder().decode([RawCandle].self, from: data)
+        let raw = try JSONDecoder().decode([RawCandle].self, from: await info.post(payload))
         return raw.compactMap { candle in
             guard let open = Decimal(exchangeString: candle.o),
                   let high = Decimal(exchangeString: candle.h),

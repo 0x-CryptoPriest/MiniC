@@ -44,19 +44,14 @@ struct PriceChartCard: View {
                 .frame(height: 68)
                 .accessibilityLabel("24 hour candlestick chart")
             } else {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(.quaternary)
-                    .frame(height: 68)
-                    .overlay(
-                        Text("Loading 24h history…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    )
+                SkeletonChart(height: 68, label: "Loading 24h history")
+                    .transition(.opacity)
             }
         }
         .padding(CryptoMinbarDesign.contentPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardSurface()
+        .animation(.easeOut(duration: 0.3), value: candles.count >= 2)
     }
 
     private func color(for candle: PriceCandle) -> Color {

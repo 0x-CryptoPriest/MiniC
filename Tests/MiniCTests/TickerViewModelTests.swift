@@ -7,17 +7,30 @@ struct TickerViewModelTests {
     @MainActor
     @Test("starts with the selected symbol placeholder before websocket tick")
     func startsWithSelectedSymbolPlaceholder() {
-        resetTickerPreferences()
-        let viewModel = TickerViewModel(streamProvider: MockTickerStreamProvider(), candleService: StubCandleService(), catalogService: StubCatalogService())
+        let viewModel = makeTicker(streamProvider: MockTickerStreamProvider(), candleService: StubCandleService(), catalogService: StubCatalogService())
 
         #expect(viewModel.statusTitle == "BTC --")
     }
 
     @MainActor
+    @Test("favorites keep their order, toggle off, and persist")
+    func favorites() {
+        let defaults = freshDefaults()
+        let viewModel = makeTicker(defaults: defaults)
+        let ids = CoinInfo.defaultSymbols.map(\.id)
+        viewModel.toggleFavorite(ids[1])
+        viewModel.toggleFavorite(ids[0])
+        viewModel.toggleFavorite("NOT-LISTED")
+        #expect(viewModel.favoriteCoins.map(\.id) == [ids[1], ids[0]])   // unlisted IDs are skipped
+        viewModel.toggleFavorite(ids[1])
+        #expect(!viewModel.isFavorite(ids[1]))
+        #expect(makeTicker(defaults: defaults).favorites == [ids[0], "NOT-LISTED"])
+    }
+
+    @MainActor
     @Test("defaults to BTC on Hyperliquid")
     func defaultsToBtcUsdt() {
-        resetTickerPreferences()
-        let viewModel = TickerViewModel(streamProvider: MockTickerStreamProvider(), candleService: StubCandleService(), catalogService: StubCatalogService())
+        let viewModel = makeTicker(streamProvider: MockTickerStreamProvider(), candleService: StubCandleService(), catalogService: StubCatalogService())
 
         #expect(viewModel.selectedCoin.id == "BTC")
         #expect(viewModel.coins == CoinInfo.defaultSymbols)
@@ -27,9 +40,8 @@ struct TickerViewModelTests {
     @MainActor
     @Test("connects to the public feed without any credentials")
     func connectsWithoutCredentials() async {
-        resetTickerPreferences()
         let provider = RecordingTickerStreamProvider()
-        let viewModel = TickerViewModel(streamProvider: provider, candleService: StubCandleService(), catalogService: StubCatalogService())
+        let viewModel = makeTicker(streamProvider: provider, candleService: StubCandleService(), catalogService: StubCatalogService())
 
         viewModel.start()
 
@@ -39,9 +51,8 @@ struct TickerViewModelTests {
     @MainActor
     @Test("switches websocket subscriptions one at a time")
     func switchesWebSocketSubscriptionsOneAtATime() async {
-        resetTickerPreferences()
         let provider = RecordingTickerStreamProvider()
-        let viewModel = TickerViewModel(streamProvider: provider, candleService: StubCandleService(), catalogService: StubCatalogService())
+        let viewModel = makeTicker(streamProvider: provider, candleService: StubCandleService(), catalogService: StubCatalogService())
 
         viewModel.start()
         #expect(await waitUntil { provider.snapshot.startedSymbols == ["BTC"] })
@@ -55,14 +66,13 @@ struct TickerViewModelTests {
     @MainActor
     @Test("computes the change from the historical baseline, not from zero")
     func computesChangeFromBaseline() async {
-        resetTickerPreferences()
         let provider = RecordingTickerStreamProvider() // yields price 100
         let now = Date()
         let candles = [
             PriceCandle(closeTime: now.addingTimeInterval(-3600), close: 80), // 1h ago
             PriceCandle(closeTime: now.addingTimeInterval(-300), close: 95)    // 5m ago
         ]
-        let viewModel = TickerViewModel(
+        let viewModel = makeTicker(
             streamProvider: provider,
             candleService: StubCandleService(candles),
             catalogService: StubCatalogService()
@@ -99,9 +109,39 @@ struct StubCatalogService: CoinCatalogProviding {
     }
 }
 
-private func resetTickerPreferences() {
-    for key in ["selectedCoinID", "priceAlerts", "showChangeInBar", "cachedCatalog"] {
-        UserDefaults.standard.removeObject(forKey: key)
+/// A ticker with its own empty settings and no live network: tests never
+/// share state with each other or with the installed app.
+@MainActor
+func makeTicker(
+    streamProvider: any TickerStreamProvider = MockTickerStreamProvider(),
+    candleService: any CandleProviding = StubCandleService(),
+    catalogService: any CoinCatalogProviding = StubCatalogService(),
+    statsService: any MarketStatsProviding = StubStatsService(),
+    defaults: UserDefaults = freshDefaults(),
+    notifier: AlertNotifier = .none
+) -> TickerViewModel {
+    TickerViewModel(streamProvider: streamProvider, candleService: candleService, catalogService: catalogService,
+                    statsService: statsService, accountService: StubAccountService(), defaults: defaults,
+                    loginItem: .off, notifier: notifier)
+}
+
+/// An empty, uniquely named UserDefaults suite.
+func freshDefaults() -> UserDefaults {
+    let name = "MiniCTests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: name)!
+    defaults.removePersistentDomain(forName: name)
+    return defaults
+}
+
+struct StubStatsService: MarketStatsProviding {
+    var all: [String: MarketStats] = [:]
+    func stats(coin: String) async throws -> MarketStats? { all[coin] }
+    func allStats() async throws -> [String: MarketStats] { all }
+}
+
+struct StubAccountService: AccountProviding {
+    func account(address: String) async throws -> HyperliquidAccount {
+        HyperliquidAccount(accountValue: 0, marginUsed: 0, withdrawable: 0, positions: [])
     }
 }
 
@@ -179,7 +219,7 @@ final class RecordingTickerStreamProvider: TickerStreamProvider, @unchecked Send
 }
 
 @MainActor
-private func waitUntil(
+func waitUntil(
     timeoutNanoseconds: UInt64 = 2_000_000_000,
     condition: @escaping () -> Bool
 ) async -> Bool {

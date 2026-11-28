@@ -4,6 +4,8 @@ struct PopoverActionBar: View {
     let isShowingSettings: Bool
     let isShowingDetails: Bool
     let toggleDetails: () -> Void
+    let isShowingAgent: Bool
+    let toggleAgent: () -> Void
     let refresh: () -> Void
     let toggleSettings: () -> Void
     let quit: () -> Void
@@ -14,6 +16,15 @@ struct PopoverActionBar: View {
                 .buttonStyle(.borderedProminent)
 
             Spacer()
+
+            if isShowingDetails {
+                Toggle(isOn: Binding(get: { isShowingAgent }, set: { _ in toggleAgent() })) {
+                    Image(systemName: "sparkles")
+                }
+                .toggleStyle(.button)
+                .help(isShowingAgent ? "Hide agent" : "Show agent")
+                .accessibilityLabel("Agent")
+            }
 
             Toggle(isOn: Binding(get: { isShowingDetails }, set: { _ in toggleDetails() })) {
                 Image(systemName: isShowingDetails
