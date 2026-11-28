@@ -1,75 +1,124 @@
 # MiniC
 
-A lightweight macOS menu-bar crypto ticker powered entirely by the **Hyperliquid public feed** — no account, no API key, no tracking. The live price sits in your menu bar; click it for a compact panel with a 24-hour candlestick chart, configurable change windows, and price alerts.
+A macOS menu-bar market terminal for **Hyperliquid**: live prices in your menu bar, and one click away a full chart with indicators, a market screener, funding and order-flow data, a read-only wallet view, RSS news, and an AI analyst that can read all of it. No exchange account or API key is needed for market data.
 
 <p align="center">
-  <img src="docs/screenshot-compact.png" alt="MiniC compact panel" width="280">
+  <img src="docs/screenshot-markets.png" alt="MiniC expanded view: top movers, price and stats, full chart" width="900">
 </p>
 
 ## Features
 
-- **Live price in the menu bar** — streamed from Hyperliquid's public trade websocket. Optionally append the change % (see Settings).
-- **Top 50 markets, searchable** — pick any of the 50 most-active Hyperliquid perps from a dropdown with type-to-filter. (Hyperliquid has no market cap, so markets are ranked by 24-hour trading volume.)
-- **Accurate on open** — the 1h / 24h change is computed from a Hyperliquid historical candle snapshot fetched on connect, so the numbers are real immediately instead of starting from zero.
-- **Configurable change windows** — each stat tile is tap-to-pick between `15m / 1h / 24h`; your choice is remembered.
-- **24-hour candlestick chart** — hourly OHLC (green up / red down), drawn from the same data already fetched for the change calculation, so it costs no extra network.
-- **Price alerts** — set above/below thresholds per coin and get a native macOS notification when they trigger.
-- **Connection status dot** — green = live, pulsing yellow = connecting / reconnecting, red = can't reach the feed.
-- **Resilient & light** — websocket heartbeat with stale-connection detection, instant reconnect on network return or wake-from-sleep, and coalesced UI updates to keep idle CPU low.
-- **Launch at login** and native macOS notifications, both opt-in.
+### Markets
+- **Live price in the menu bar**, streamed from Hyperliquid's public websocket, with optional change % and a 24h sparkline. Add up to three more symbols alongside it.
+- **175+ markets**: crypto perps plus stocks, indices, commodities and FX from Hyperliquid's tradfi DEX. Search with **⌘K**, and star symbols into a **Favorites** group.
+- **Top movers** by group, with volume and mini charts, plus a Favorites watchlist.
+- **Price alerts** on price, 24h change, funding rate or 1h RSI, optionally repeating, as native notifications.
+- **⌃⌥M** opens MiniC from any app.
 
-| Full panel | Alert notification |
+### Chart
+- **Candlestick chart** from 1m to 1W: pan and zoom with the trackpad or arrow keys, log scale, compare with another symbol, and draw horizontal levels (⌥-click).
+- **Indicators**: MA 20, EMA 50, Bollinger Bands, RSI, MACD, **volume profile** (POC and value area) and **fair value gaps** (open and filled).
+- **Side panel** with indicator readings (RSI, MACD, stochastic, %B, SMA/EMA distances), performance over 1h–90d, candle statistics, **order book**, **live trades** and **funding history**.
+
+<p align="center">
+  <img src="docs/screenshot-chart.png" alt="Chart tab with volume profile, fair value gaps and indicator readings" width="900">
+</p>
+
+### Scan
+- **Screener** across a market group: sort by price, 24h change, volume, open interest, funding APR, 1h RSI or distance from SMA 20, with presets like "RSI < 30" or "volume > 2× OI".
+- **Funding table**: which markets pay longs or shorts the most.
+- **Compare**: your favorites on one % chart, with a correlation matrix.
+- **Big trades**: trades above a threshold you set on your watched symbols, with optional notifications.
+
+<p align="center">
+  <img src="docs/screenshot-scan.png" alt="Scan tab screener" width="900">
+</p>
+
+### Wallet (read-only)
+Paste any public Hyperliquid address to see positions, margin, PnL and account-value history, and up to 2,000 recent fills. **Wallet alerts** notify you when a position nears liquidation or PnL crosses a level. No key is needed and nothing can be traded.
+
+### News
+Subscribe to RSS or Atom feeds (six crypto and markets suggestions included). Read summaries, filter to the selected coin, and send any article to the AI with **Ask the agent**.
+
+<p align="center">
+  <img src="docs/screenshot-news.png" alt="News tab" width="900">
+</p>
+
+### AI agent
+- **Bring your own model**: Anthropic, OpenAI, Gemini, DeepSeek, GLM, MiniMax, Kimi, Qwen, xAI, Mistral, OpenRouter, Groq, SiliconFlow, any OpenAI-compatible endpoint, or a local Ollama or LM Studio server. Keys are stored in the macOS Keychain.
+- **Market-aware**: every question includes the selected symbol's live price, stats, candles and indicators.
+- **Tools**: create and list alerts, draw chart levels, read wallet positions, plus any **MCP server** you connect (free presets included).
+- **Memory**, **saved chat history**, **scheduled tasks** (e.g. "BTC summary every morning at 9", delivered as a notification) and a daily token limit.
+
+| Compact panel | Alert notification |
 | --- | --- |
-| <img src="docs/screenshot-panel.png" alt="Full panel with chart, alerts and settings" width="260"> | <img src="docs/screenshot-alert.png" alt="Price alert notification" width="420"> |
+| <img src="docs/screenshot-compact.png" alt="Compact menu-bar panel" width="280"> | <img src="docs/screenshot-alert.png" alt="Price alert notification" width="420"> |
 
 ## Install
 
-Download the latest **`MiniC.dmg`** from the [**Releases**](../../releases) page, open it, and drag **MiniC** to **Applications**. It runs as a menu-bar item (no Dock icon).
+1. Download **`MiniC.dmg`** from the latest [**Release**](../../releases/latest).
+2. Open it and drag **MiniC** to **Applications**.
+3. MiniC is ad-hoc signed, not notarized, so macOS blocks it the first time. Open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. Or run:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/MiniC.app
+   ```
 
-The DMG is built in the cloud by GitHub Actions and attached to each release — nothing is uploaded by hand. It is ad-hoc signed (not notarized), so on first launch you may need to right-click → **Open** to get past Gatekeeper.
+MiniC runs in the menu bar (no Dock icon). Requires **macOS 14 (Sonoma) or later** on Apple Silicon.
 
-## Requirements
+## Privacy and data
 
-- macOS 14 (Sonoma) or later
-- Swift 6.1 toolchain / Xcode 16 (only to build from source)
+- **Everything stays on your Mac.** Settings, alerts, favorites, chats, memory, scheduled tasks and news subscriptions are stored in `~/Library/Preferences/local.minic.plist`. API keys and MCP secrets live in the macOS Keychain. Market data is held in memory only.
+- **MiniC has no server, accounts or analytics.** It connects only to:
+  - **Hyperliquid's public API**, for market data and any wallet address you enter;
+  - **your chosen AI provider**, only when you use the agent;
+  - **the RSS feeds and MCP servers you add**;
+  - **GitHub**, once at launch to check for a newer release.
+- **The settings file is not encrypted**, so avoid putting secrets in chats or memory notes. To remove everything, quit MiniC, delete the plist, and remove the `MiniC.agent` entries in Keychain Access.
 
 ## Build from source
 
-Build a signed `.app` and a `.dmg` locally:
+Requires Xcode 16 or later (Swift 6.1).
 
 ```bash
 ./scripts/make_app.sh
 ```
 
-This produces `MiniC.app` and `MiniC.dmg` in the repo root. For a quick debug build during development:
+This builds `MiniC.app` and `MiniC.dmg` in the repo root. For development:
 
 ```bash
 swift build
 ```
 
-> Note: launched as a bare binary the app skips notification setup (it needs an app bundle); use the `.app` for the full experience.
+```bash
+swift test
+```
+
+To regenerate the README screenshots with live data:
+
+```bash
+SHOTS=docs swift test --filter screenshots
+```
 
 ## Releasing
 
-Pushing a version tag triggers the GitHub Actions workflow that builds the DMG on a macOS runner and publishes it to a Release:
+Pushing a version tag runs the GitHub Actions workflow. It runs the tests, builds the DMG on a macOS runner and attaches it to a GitHub Release.
 
 ```bash
-git tag v1.2.0
-git push origin v1.2.0
+git tag v2.0.0
 ```
 
-## How it works
+```bash
+git push origin v2.0.0
+```
 
-- **Data source:** the public Hyperliquid endpoints only — `wss://api.hyperliquid.xyz/ws` (trades) and `https://api.hyperliquid.xyz/info` (`metaAndAssetCtxs` for the market list, `candleSnapshot` for the historical baseline). No credentials are sent or stored.
-- **Change %:** `(current price − close N ago) / close N ago`, where the reference comes from a 24h snapshot of 5-minute candles, refreshed at most every 5 minutes.
-- **UI:** SwiftUI + AppKit; the popover self-sizes to its content, the chart uses Swift Charts, and the menu-bar item is fixed-width so it doesn't shift as the price updates.
+## Project layout
 
-## Privacy
+Domain terms used across the code are defined in [`GLOSSARY.md`](GLOSSARY.md). The main pieces:
 
-MiniC talks only to `api.hyperliquid.xyz`. It has no accounts, sends no credentials, and collects no analytics. Your selected coin, chosen change windows, and price alerts are stored locally in `UserDefaults`.
-
-## Tech notes
-
-- `TickerViewModel` orchestrates the stream, candle baseline, market catalog, alerts, and connection state.
-- `PriceBaseline` is a small pure type (historical candles → percent change) that's unit-testable in isolation.
-- Tests use Apple's swift-testing framework and run under Xcode / `xcodebuild test` (the `Testing` module isn't available with a Command Line Tools–only toolchain).
+- `TickerViewModel`: live state of the selected market, settings, alerts and wallet.
+- `HyperliquidInfo`: every request to Hyperliquid's public `info` endpoint.
+- `TradeTape`: live trades over one websocket.
+- `Indicators`, `ChartReadings`, `VolumeProfile`, `FairValueGap`: pure, unit-tested calculations.
+- `AgentViewModel`, `AgentToolRegistry`, `AgentWire`, `MCPManager`: the AI agent, its tools, the provider wire formats and MCP servers.
+- `NewsStore`: RSS subscriptions.
+- `ScheduledTaskStore`: scheduled AI tasks.
